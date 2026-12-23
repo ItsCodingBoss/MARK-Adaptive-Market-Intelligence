@@ -1,63 +1,98 @@
 # MARK — Adaptive Market Intelligence
 
-**An ambitious AI-powered market research and prediction system.**
+A research system for predicting the next-day direction of the **NIFTY 50** index, built around one rule: every model has to beat a simple baseline on data it has never seen, or it doesn't get promoted.
 
-## About
+![NIFTY 50 closing price, 2011 to 2026](docs/images/nifty50_price_trend.png)
 
-MARK is an ongoing machine learning project aimed at building an adaptive market intelligence system that goes beyond traditional market prediction.
+## Problem
 
-The goal is to develop a system that can analyze financial markets, make predictions, evaluate its own performance, investigate mistakes, generate new hypotheses, and improve through continuous research and experimentation.
+Can technical features computed from daily price data predict whether NIFTY 50 will close higher tomorrow than today?
 
-Rather than simply predicting market movements, MARK aims to understand market behaviour and learn from evidence.
+This is a hard problem on purpose. Daily index returns are close to random, so the interesting work is in honest evaluation: building a pipeline that can tell a real edge from noise.
 
-## Vision
+## Data
 
-The long-term vision of MARK is to build an intelligent system capable of:
+- **Source:** Yahoo Finance (`^NSEI`), daily OHLCV, October 2011 to October 2026
+- **Ingestion:** incremental download with a 7-day overlap, duplicate removal and atomic file writes (`src/mark/data_engine/`)
+- **Validation:** invalid and duplicate dates, impossible OHLC relationships and zero or negative prices are caught before any file is saved
+- **Target:** `target_up = 1` if the next trading day's close is higher than today's close, otherwise `0`
 
-- Analyzing financial market data.
-- Predicting potential market movements.
-- Evaluating predictions against actual outcomes.
-- Investigating why predictions succeed or fail.
-- Generating and testing new trading hypotheses.
-- Discovering useful patterns and relationships in market data.
-- Improving models through evidence-based experimentation.
-- Maintaining knowledge from previous research.
+Raw and processed data are not committed (see `.gitignore`); the ingestion script rebuilds them.
 
-## Core Idea
+## Approach
 
-**Predict → Evaluate → Investigate → Experiment → Learn → Improve**
+1. **Feature engineering** (`src/mark/feature_engine/feature_engineering.py`), 10 features:
+   daily, 5-day and 10-day returns; 10- and 20-day moving averages; 10- and 20-day volatility; 14-day RSI; and price distance from each moving average.
+2. **Chronological split** (no shuffling, so the model never sees the future):
 
-MARK is designed around the idea that a good prediction system should not only make predictions but also understand its mistakes and continuously search for better approaches.
+   | Split | Rows | Period |
+   |---|---:|---|
+   | Train | 2,563 | 2011-11-03 to 2022-04-27 |
+   | Validation | 548 | 2022-04-28 to 2024-07-19 |
+   | Test (held back) | 550 | 2024-07-22 to 2026-10-08 |
 
-## Initial Development
+   The last row of each split is dropped so a target can't leak across the boundary. The test period stays untouched until model selection is finished.
+3. **Baselines first:** a majority-class baseline (always predict the most common training class, which is UP) and a class-frequency probability baseline.
+4. **Model:** Logistic Regression with standard scaling (`src/mark/prediction_engine/`), evaluated with accuracy, balanced accuracy, precision, recall, F1, Brier score and log loss.
 
-The project initially focuses on the NIFTY 50 market index using historical daily market data.
+## Results (validation set, experiment EXP-001)
 
-Current development includes:
+| Metric | Majority baseline | Logistic Regression |
+|---|---:|---:|
+| Accuracy | 56.20% | 57.30% |
+| Balanced accuracy | 50.00%* | 52.26% |
+| Brier score (lower is better) | 0.24680 | 0.24545 |
+| Log loss (lower is better) | 0.68675 | 0.68405 |
 
-- Historical market data collection.
-- Data cleaning and preprocessing.
-- Feature engineering.
-- Machine learning model development.
-- Time-based model validation.
+\*Always predicting one class gives 50% balanced accuracy by definition. The Brier score and log loss baselines use the training class frequencies.
 
-## Technology Stack
+**What this means:** the model is only about 1 point better than always guessing UP. It predicted UP on 91% of validation days, and its probabilities for real UP days and real DOWN days overlap almost completely (median 53.8% vs 53.0%). A threshold sweep raised balanced accuracy to 55.7% at a 0.55 cutoff, but that was tuned on a single validation period, so I didn't adopt it.
 
-- Python
-- Pandas & NumPy
-- Scikit-learn
-- PyTorch (currently learning)
-- Matplotlib
-- Git & GitHub
+**Decision:** keep Logistic Regression as the reference model; don't promote it. Full write-up: [`experiments/reports/EXP-001_logistic_regression_baseline.md`](experiments/reports/EXP-001_logistic_regression_baseline.md).
 
-## Development Status
+## How to run
 
-<badge color="success">Active Development</badge>
+The scripts currently expect the project at `~/MARK`.
 
-MARK is currently in its initial data engineering and machine learning development stage. Its advanced research, experimentation, and adaptive learning capabilities are part of the long-term roadmap.
+```bash
+git clone https://github.com/ItsCodingBoss/MARK-Adaptive-Market-Intelligence.git ~/MARK
+cd ~/MARK
+python -m venv .venv && source .venv/bin/activate
+pip install pandas numpy scikit-learn yfinance matplotlib
+pip install -e .
 
-## Long-Term Goal
+python -m mark.data_engine.ingestion_coordinator      # download NIFTY 50 data
+python -m mark.data_engine.clean_nifty_data           # clean and validate
+python -m mark.feature_engine.feature_engineering     # build features and splits
+python -m mark.prediction_engine.logistic_regression_model   # train and evaluate
+```
 
-To develop MARK into an intelligent market research system that can independently investigate market behaviour, challenge its own assumptions, test new ideas, and improve its predictive capabilities through validated evidence.
+Exploratory analysis (return distribution, volatility regimes, feature correlations) is in [`notebooks/01_data_exploration.ipynb`](notebooks/01_data_exploration.ipynb).
 
-**MARK is not just about predicting the market. It's about building a system that learns how to understand it.**
+## Project structure
+
+```
+src/mark/
+├── data_engine/          # ingestion, cleaning, validation
+├── feature_engine/       # technical features, target, chronological split
+├── prediction_engine/    # baselines, logistic regression, evaluation, thresholds
+├── visualization_engine/ # price charts
+└── security_engine/      # file checks for incoming data (in progress)
+experiments/reports/      # one write-up per experiment
+notebooks/                # exploratory data analysis
+```
+
+## Next steps
+
+1. Audit target alignment and check for data leakage
+2. Study how results change across market regimes (calm vs high-volatility periods)
+3. Train Random Forest on the same split and compare against the same baselines
+4. Only then evaluate the chosen model once on the held-back test period
+
+## Long-term vision
+
+MARK is designed around a loop: **Predict → Evaluate → Investigate → Experiment → Learn → Improve**. The goal is a system that records why its predictions succeed or fail, tests new hypotheses against evidence, and keeps what it learns, rather than a single model tuned to look good on one chart.
+
+## Tech stack
+
+Python · Pandas · NumPy · scikit-learn · yfinance · Matplotlib · Jupyter · Git
